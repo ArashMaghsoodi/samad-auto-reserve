@@ -54,6 +54,50 @@ class UserRepositoryTests(unittest.TestCase):
         self.assertEqual(self.repository.get_preferences(123), initial)
         self.assertEqual(self.repository.get_preferences(456), [])
 
+    def test_remembered_hall_survives_deactivating_a_preference(self) -> None:
+        self.repository.ensure_user(123, "University")
+        self.repository.replace_preferences(
+            123,
+            [MealPreference(0, Meal.LUNCH, "Central Brothers")],
+        )
+
+        self.repository.replace_preferences(123, [])
+
+        self.assertEqual(self.repository.get_preferences(123), [])
+        self.assertEqual(
+            self.repository.get_remembered_hall(123, 0, Meal.LUNCH),
+            "Central Brothers",
+        )
+
+    def test_remembered_halls_are_scoped_by_user_day_and_meal(self) -> None:
+        self.repository.ensure_user(123, "University")
+        self.repository.ensure_user(456, "University")
+        self.repository.set_remembered_hall(123, 0, Meal.LUNCH, "Central Brothers")
+        self.repository.set_remembered_hall(123, 0, Meal.DINNER, "Hafez")
+        self.repository.set_remembered_hall(456, 0, Meal.LUNCH, "Central Sisters")
+
+        self.assertEqual(
+            self.repository.get_remembered_hall(123, 0, Meal.LUNCH),
+            "Central Brothers",
+        )
+        self.assertEqual(
+            self.repository.get_remembered_hall(123, 0, Meal.DINNER),
+            "Hafez",
+        )
+        self.assertEqual(
+            self.repository.get_remembered_hall(456, 0, Meal.LUNCH),
+            "Central Sisters",
+        )
+        self.assertIsNone(self.repository.get_remembered_hall(456, 0, Meal.DINNER))
+
+    def test_remembered_halls_cascade_when_user_is_removed(self) -> None:
+        self.repository.ensure_user(123, "University")
+        self.repository.set_remembered_hall(123, 0, Meal.LUNCH, "Central Brothers")
+
+        self.repository.remove_user(123)
+
+        self.assertIsNone(self.repository.get_remembered_hall(123, 0, Meal.LUNCH))
+
     def test_rejects_invalid_weekday_and_empty_dining_hall(self) -> None:
         with self.assertRaisesRegex(ValueError, "weekday"):
             MealPreference(7, Meal.LUNCH, "Hall")

@@ -5,14 +5,14 @@
 **Description:** Add idempotent storage for each user's last selected hall per weekday/meal, independently from active preferences. Active preference writes update remembered halls; preference removal leaves remembered values intact.
 
 **Acceptance criteria:**
-- [ ] Existing databases gain the new table without data loss.
-- [ ] Remembered halls are isolated by user, weekday, and meal.
-- [ ] Saving active preferences updates remembered halls; removing an active preference preserves its remembered hall.
-- [ ] User deletion cascades to remembered halls.
+- [x] Existing databases gain the new table without data loss.
+- [x] Remembered halls are isolated by user, weekday, and meal.
+- [x] Saving active preferences updates remembered halls; removing an active preference preserves its remembered hall.
+- [x] User deletion cascades to remembered halls.
 
 **Verification:**
-- [ ] Run focused storage tests: `python -m unittest discover -s tests -p test_storage.py -v`.
-- [ ] Run syntax check: `python -m compileall -q src tests`.
+- [x] Run focused storage tests: `python -m unittest discover -s tests -p test_storage.py -v`.
+- [x] Run syntax check: `python -m compileall -q src tests`.
 
 **Dependencies:** None.
 

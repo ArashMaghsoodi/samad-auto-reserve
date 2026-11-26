@@ -59,6 +59,13 @@ class UserRepository:
                     dining_hall TEXT NOT NULL,
                     PRIMARY KEY (telegram_user_id, weekday, meal)
                 );
+                CREATE TABLE IF NOT EXISTS remembered_halls (
+                    telegram_user_id INTEGER NOT NULL REFERENCES users(telegram_user_id) ON DELETE CASCADE,
+                    weekday INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+                    meal TEXT NOT NULL CHECK (meal IN ('breakfast', 'lunch', 'dinner')),
+                    dining_hall TEXT NOT NULL,
+                    PRIMARY KEY (telegram_user_id, weekday, meal)
+                );
                 CREATE TABLE IF NOT EXISTS reservation_runs (
                     run_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     telegram_user_id INTEGER NOT NULL REFERENCES users(telegram_user_id) ON DELETE CASCADE,
@@ -222,6 +229,18 @@ class UserRepository:
                     for item in items
                 ],
             )
+            connection.executemany(
+                """
+                INSERT INTO remembered_halls (telegram_user_id, weekday, meal, dining_hall)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (telegram_user_id, weekday, meal) DO UPDATE SET
+                    dining_hall = excluded.dining_hall
+                """,
+                [
+                    (telegram_user_id, item.weekday, item.meal.value, item.dining_hall)
+                    for item in items
+                ],
+            )
 
     def get_preferences(self, telegram_user_id: int) -> list[MealPreference]:
         self._validate_user_id(telegram_user_id)
@@ -243,6 +262,56 @@ class UserRepository:
             )
             for row in rows
         ]
+
+    def set_remembered_hall(
+        self,
+        telegram_user_id: int,
+        weekday: int,
+        meal: Meal,
+        dining_hall: str,
+    ) -> None:
+        self._validate_user_id(telegram_user_id)
+        preference = MealPreference(weekday, meal, dining_hall)
+        with self._connect() as connection:
+            user = connection.execute(
+                "SELECT 1 FROM users WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            ).fetchone()
+            if user is None:
+                raise LookupError("user is not configured")
+            connection.execute(
+                """
+                INSERT INTO remembered_halls (telegram_user_id, weekday, meal, dining_hall)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (telegram_user_id, weekday, meal) DO UPDATE SET
+                    dining_hall = excluded.dining_hall
+                """,
+                (
+                    telegram_user_id,
+                    preference.weekday,
+                    preference.meal.value,
+                    preference.dining_hall,
+                ),
+            )
+
+    def get_remembered_hall(
+        self,
+        telegram_user_id: int,
+        weekday: int,
+        meal: Meal,
+    ) -> str | None:
+        self._validate_user_id(telegram_user_id)
+        preference = MealPreference(weekday, meal, "_")
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT dining_hall
+                FROM remembered_halls
+                WHERE telegram_user_id = ? AND weekday = ? AND meal = ?
+                """,
+                (telegram_user_id, preference.weekday, preference.meal.value),
+            ).fetchone()
+        return row["dining_hall"] if row is not None else None
 
     def update_schedule(
         self,
