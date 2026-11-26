@@ -27,13 +27,13 @@
 **Description:** Add an inline main menu opened by `/start`, compact callbacks, callback acknowledgement, menu navigation, and button entry points for current actions. Keep legacy handlers functional but stop advertising operational commands.
 
 **Acceptance criteria:**
-- [ ] `/start` returns a welcome message with inline keyboard buttons.
-- [ ] Current non-schedule actions reachable from the menu are routed through callbacks.
-- [ ] Menu actions remain private-chat-only and callbacks are acknowledged.
-- [ ] `set_my_commands` advertises only `/start` and `/help`.
+- [x] `/start` returns a welcome message with inline keyboard buttons.
+- [x] Current non-schedule actions reachable from the menu are routed through callbacks.
+- [x] Menu actions remain private-chat-only and callbacks are acknowledged.
+- [x] `set_my_commands` advertises only `/start` and `/help`.
 
 **Verification:**
-- [ ] Run focused Telegram tests: `python -m unittest discover -s tests -p test_telegram_bot.py -v`.
+- [x] Run focused Telegram tests: `python -m unittest discover -s tests -p test_telegram_bot.py -v`.
 
 **Dependencies:** None.
 
@@ -48,13 +48,13 @@
 **Description:** Let users enter the existing credential setup flow from a button, cancel via an inline action, and return to the menu after completion without changing security behavior.
 
 **Acceptance criteria:**
-- [ ] Credential setup is reachable from the inline menu.
-- [ ] Username/password states and encrypted persistence remain unchanged.
-- [ ] Password message deletion and failure notification remain intact.
-- [ ] Cancel clears transient credential state and returns a menu affordance.
+- [x] Credential setup is reachable from the inline menu.
+- [x] Username/password states and encrypted persistence remain unchanged.
+- [x] Password message deletion and failure notification remain intact.
+- [x] Cancel clears transient credential state and returns a menu affordance.
 
 **Verification:**
-- [ ] Run focused Telegram tests: `python -m unittest discover -s tests -p test_telegram_bot.py -v`.
+- [x] Run focused Telegram tests: `python -m unittest discover -s tests -p test_telegram_bot.py -v`.
 
 **Dependencies:** Task 2.
 
@@ -69,11 +69,11 @@
 **Description:** Update user-facing setup and command documentation to explain the inline menu, compatibility commands, and deferred food-grid functionality.
 
 **Acceptance criteria:**
-- [ ] README accurately describes menu entry points and credential privacy behavior.
-- [ ] README does not claim the deferred Sat-Wed grid or live food fetching is implemented.
+- [x] README accurately describes menu entry points and credential privacy behavior.
+- [x] README does not claim the deferred Sat-Wed grid or live food fetching is implemented.
 
 **Verification:**
-- [ ] Manually review the README diff.
+- [x] Manually review the README diff.
 
 **Dependencies:** Tasks 2 and 3.
 
@@ -84,6 +84,6 @@
 
 ## Checkpoint: Complete
 
-- [ ] Focused storage and Telegram tests pass.
-- [ ] Full suite is checked; pre-existing unrelated failure is reported rather than hidden.
-- [ ] Syntax check passes and no unrelated files are changed.
+- [x] Focused storage and Telegram tests pass.
+- [x] Full suite is checked; the existing login-navigation test failure is reported rather than hidden.
+- [x] Syntax check passes and no unrelated files are changed.

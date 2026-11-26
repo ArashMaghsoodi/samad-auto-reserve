@@ -98,6 +98,25 @@ class UserRepositoryTests(unittest.TestCase):
 
         self.assertIsNone(self.repository.get_remembered_hall(123, 0, Meal.LUNCH))
 
+    def test_existing_active_preferences_seed_remembered_halls(self) -> None:
+        preference = MealPreference(2, Meal.DINNER, "Hafez")
+        self.repository.ensure_user(123, "University")
+        self.repository.replace_preferences(123, [preference])
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            connection.execute("DROP TABLE remembered_halls")
+            connection.commit()
+
+        upgraded_repository = UserRepository(
+            self.database_path,
+            Fernet.generate_key().decode("ascii"),
+        )
+
+        self.assertEqual(upgraded_repository.get_preferences(123), [preference])
+        self.assertEqual(
+            upgraded_repository.get_remembered_hall(123, 2, Meal.DINNER),
+            "Hafez",
+        )
+
     def test_rejects_invalid_weekday_and_empty_dining_hall(self) -> None:
         with self.assertRaisesRegex(ValueError, "weekday"):
             MealPreference(7, Meal.LUNCH, "Hall")

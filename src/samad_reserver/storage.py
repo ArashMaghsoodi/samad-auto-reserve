@@ -75,6 +75,15 @@ class UserRepository:
                 );
                 """
             )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO remembered_halls (
+                    telegram_user_id, weekday, meal, dining_hall
+                )
+                SELECT telegram_user_id, weekday, meal, dining_hall
+                FROM meal_preferences
+                """
+            )
 
     @staticmethod
     def _validate_user_id(telegram_user_id: int) -> None:

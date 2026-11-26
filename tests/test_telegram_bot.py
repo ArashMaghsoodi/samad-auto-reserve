@@ -20,6 +20,121 @@ from samad_reserver.telegram_bot import (
 
 
 class TelegramCommandTests(unittest.TestCase):
+    def test_start_displays_inline_menu_and_credentials_callback_starts_setup(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            repository = UserRepository(
+                Path(temp_dir) / "users.sqlite3",
+                Fernet.generate_key().decode("ascii"),
+            )
+            api = telebot.TeleBot("123456:ABCdefFakeTokenForTests")
+            api.send_message = Mock()
+            api.answer_callback_query = Mock()
+            api.delete_message = Mock(return_value=True)
+            settings = Settings(
+                telegram_bot_token="123456:ABCdefFakeTokenForTests",
+                credential_encryption_key=Fernet.generate_key().decode("ascii"),
+                database_path=str(Path(temp_dir) / "unused.sqlite3"),
+                samad_base_url="https://food.sru.ac.ir",
+                default_university="دانشگاه شهید رجایی",
+                browser_headless=True,
+            )
+            controller = TelegramBot(settings, repository, reservation_service=None, api=api)
+            private_chat = SimpleNamespace(id=50, type="private")
+            user = SimpleNamespace(id=123)
+
+            controller._handle_start(SimpleNamespace(chat=private_chat, from_user=user))
+
+            markup = api.send_message.call_args.kwargs["reply_markup"]
+            callback_data = {
+                button.callback_data
+                for row in markup.keyboard
+                for button in row
+            }
+            self.assertIn("menu:credentials", callback_data)
+            self.assertIn("menu:balance", callback_data)
+            self.assertIn("menu:run", callback_data)
+
+            controller._handle_callback(
+                SimpleNamespace(
+                    id="callback-1",
+                    data="menu:credentials",
+                    message=SimpleNamespace(chat=private_chat),
+                    from_user=user,
+                )
+            )
+
+            self.assertEqual(controller._get_state(123), "username")
+            self.assertIn("not end-to-end encrypted", api.send_message.call_args.args[1])
+            api.answer_callback_query.assert_called_once_with("callback-1")
+
+    def test_menu_callback_uses_the_clicking_users_id_for_balance(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            repository = UserRepository(
+                Path(temp_dir) / "users.sqlite3",
+                Fernet.generate_key().decode("ascii"),
+            )
+            api = telebot.TeleBot("123456:ABCdefFakeTokenForTests")
+            api.send_message = Mock()
+            api.answer_callback_query = Mock()
+            settings = Settings(
+                telegram_bot_token="123456:ABCdefFakeTokenForTests",
+                credential_encryption_key=Fernet.generate_key().decode("ascii"),
+                database_path=str(Path(temp_dir) / "unused.sqlite3"),
+                samad_base_url="https://food.sru.ac.ir",
+                default_university="دانشگاه شهید رجایی",
+                browser_headless=True,
+            )
+            service = SimpleNamespace(
+                run_for_user=Mock(),
+                check_balance_for_user=Mock(return_value="اعتبار فعلی شما: ۲۲۰,۰۰۰ تومان"),
+            )
+            controller = TelegramBot(settings, repository, service, api=api)
+            callback = SimpleNamespace(
+                id="callback-2",
+                data="menu:balance",
+                from_user=SimpleNamespace(id=123),
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=50, type="private"),
+                    from_user=SimpleNamespace(id=999),
+                ),
+            )
+
+            controller._handle_callback(callback)
+
+            service.check_balance_for_user.assert_called_once_with(123)
+            self.assertIn("۲۲۰,۰۰۰", api.send_message.call_args.args[1])
+
+    def test_menu_callback_rejects_group_chat(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            repository = UserRepository(
+                Path(temp_dir) / "users.sqlite3",
+                Fernet.generate_key().decode("ascii"),
+            )
+            api = telebot.TeleBot("123456:ABCdefFakeTokenForTests")
+            api.send_message = Mock()
+            api.answer_callback_query = Mock()
+            settings = Settings(
+                telegram_bot_token="123456:ABCdefFakeTokenForTests",
+                credential_encryption_key=Fernet.generate_key().decode("ascii"),
+                database_path=str(Path(temp_dir) / "unused.sqlite3"),
+                samad_base_url="https://food.sru.ac.ir",
+                default_university="دانشگاه شهید رجایی",
+                browser_headless=True,
+            )
+            controller = TelegramBot(settings, repository, None, api=api)
+            callback = SimpleNamespace(
+                id="callback-3",
+                data="menu:credentials",
+                from_user=SimpleNamespace(id=123),
+                message=SimpleNamespace(chat=SimpleNamespace(id=-50, type="group")),
+            )
+
+            controller._handle_callback(callback)
+
+            self.assertIsNone(controller._get_state(123))
+            self.assertIn("private chat", api.send_message.call_args.args[1])
+            api.answer_callback_query.assert_called_once_with("callback-3")
+
     def test_manual_run_reports_insufficient_balance_in_persian(self) -> None:
         with TemporaryDirectory() as temp_dir:
             repository = UserRepository(
@@ -137,6 +252,64 @@ class TelegramCommandTests(unittest.TestCase):
                 "sensitive-password",
             )
             api.delete_message.assert_called_once_with(50, 2)
+            self.assertIn(
+                "menu:credentials",
+                {
+                    button.callback_data
+                    for row in api.send_message.call_args.kwargs["reply_markup"].keyboard
+                    for button in row
+                },
+            )
+
+    def test_credentials_menu_flow_can_cancel_from_the_password_prompt(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            repository = UserRepository(
+                Path(temp_dir) / "users.sqlite3",
+                Fernet.generate_key().decode("ascii"),
+            )
+            api = telebot.TeleBot("123456:ABCdefFakeTokenForTests")
+            api.send_message = Mock()
+            api.answer_callback_query = Mock()
+            settings = Settings(
+                telegram_bot_token="123456:ABCdefFakeTokenForTests",
+                credential_encryption_key=Fernet.generate_key().decode("ascii"),
+                database_path=str(Path(temp_dir) / "unused.sqlite3"),
+                samad_base_url="https://food.sru.ac.ir",
+                default_university="دانشگاه شهید رجایی",
+                browser_headless=True,
+            )
+            controller = TelegramBot(settings, repository, None, api=api)
+            chat = SimpleNamespace(id=50, type="private")
+            user = SimpleNamespace(id=123)
+
+            controller._handle_callback(
+                SimpleNamespace(
+                    id="callback-4",
+                    data="menu:credentials",
+                    message=SimpleNamespace(chat=chat),
+                    from_user=user,
+                )
+            )
+            controller._handle_pending_text(
+                SimpleNamespace(chat=chat, from_user=user, text="student-id")
+            )
+
+            prompt_markup = api.send_message.call_args.kwargs["reply_markup"]
+            self.assertEqual(
+                prompt_markup.keyboard[0][0].callback_data,
+                "setup:cancel",
+            )
+            controller._handle_callback(
+                SimpleNamespace(
+                    id="callback-5",
+                    data="setup:cancel",
+                    message=SimpleNamespace(chat=chat),
+                    from_user=user,
+                )
+            )
+
+            self.assertIsNone(controller._get_state(123))
+            self.assertIsNone(repository.get_credentials(123))
 
     def test_credentials_cannot_be_submitted_from_group_chats(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -415,7 +588,7 @@ class TelegramCommandTests(unittest.TestCase):
             self.assertIn("locked", api.send_message.call_args.args[1].lower())
             self.assertEqual(api.delete_message.call_count, 5)
 
-    def test_start_polling_registers_verbose_in_the_telegram_command_menu(self) -> None:
+    def test_start_polling_advertises_only_entry_commands(self) -> None:
         with TemporaryDirectory() as temp_dir:
             repository = UserRepository(
                 Path(temp_dir) / "users.sqlite3",
@@ -437,7 +610,10 @@ class TelegramCommandTests(unittest.TestCase):
             controller.start_polling()
 
             commands = api.set_my_commands.call_args.args[0]
-            self.assertIn("verbose", [command.command for command in commands])
+            self.assertEqual(
+                [command.command for command in commands],
+                ["start", "help"],
+            )
 
 
 if __name__ == "__main__":

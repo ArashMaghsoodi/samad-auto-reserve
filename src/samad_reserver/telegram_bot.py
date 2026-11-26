@@ -7,7 +7,12 @@ from typing import Callable, Protocol
 
 import telebot
 from telebot.apihelper import ApiException
-from telebot.types import BotCommand, Message
+from telebot.types import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from samad_reserver.config import Settings
 from samad_reserver.domain import Meal, MealPreference, Weekday
@@ -168,6 +173,9 @@ class TelegramBot:
         self._register_handlers()
 
     def _register_handlers(self) -> None:
+        self.api.callback_query_handler(
+            func=lambda callback: True,
+        )(self._handle_callback)
         self.api.message_handler(commands=["start"])(self._handle_start)
         self.api.message_handler(commands=["help"])(self._handle_help)
         self.api.message_handler(commands=["verbose"])(self._handle_verbose)
@@ -213,6 +221,84 @@ class TelegramBot:
     def _ensure_user(self, user_id: int) -> None:
         self.repository.ensure_user(user_id, self.settings.default_university)
 
+    def _main_menu_markup(self) -> InlineKeyboardMarkup:
+        buttons = [
+            InlineKeyboardButton("Set credentials", callback_data="menu:credentials"),
+            InlineKeyboardButton("Check balance", callback_data="menu:balance"),
+            InlineKeyboardButton("Run now", callback_data="menu:run"),
+            InlineKeyboardButton("Forget credentials", callback_data="menu:forget"),
+            InlineKeyboardButton("Help", callback_data="menu:help"),
+            InlineKeyboardButton("University", callback_data="menu:university"),
+        ]
+        if self.settings.verbose_pin is not None:
+            buttons.append(
+                InlineKeyboardButton("Diagnostics", callback_data="menu:verbose")
+            )
+        markup = InlineKeyboardMarkup(row_width=2)
+        markup.add(*buttons)
+        return markup
+
+    @staticmethod
+    def _cancel_markup() -> InlineKeyboardMarkup:
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("Cancel", callback_data="setup:cancel"))
+        return markup
+
+    def _send_main_menu(self, chat_id: int, text: str = "Choose an option below.") -> None:
+        self.api.send_message(
+            chat_id,
+            text,
+            reply_markup=self._main_menu_markup(),
+        )
+
+    def _handle_callback(self, callback: telebot.types.CallbackQuery) -> None:
+        self.api.answer_callback_query(callback.id)
+        message = callback.message
+        if message is None or not self._require_private(message):
+            return
+
+        chat_id = message.chat.id
+        user_id = callback.from_user.id
+        action = callback.data or ""
+        if action == "menu:home":
+            self._send_main_menu(chat_id)
+        elif action == "menu:credentials":
+            self._begin_credentials_setup(chat_id, user_id)
+        elif action == "menu:balance":
+            self._run_service_action(message, check_balance=True, user_id=user_id)
+        elif action == "menu:run":
+            self._run_service_action(message, check_balance=False, user_id=user_id)
+        elif action == "menu:forget":
+            confirmation = InlineKeyboardMarkup()
+            confirmation.row(
+                InlineKeyboardButton(
+                    "Remove credentials",
+                    callback_data="menu:forget:confirm",
+                ),
+                InlineKeyboardButton("Keep credentials", callback_data="menu:home"),
+            )
+            self.api.send_message(
+                chat_id,
+                "Remove saved credentials and disable automatic reservations?",
+                reply_markup=confirmation,
+            )
+        elif action == "menu:forget:confirm":
+            self._forget_credentials(chat_id, user_id)
+        elif action == "menu:help":
+            self._send_help(chat_id)
+        elif action == "menu:university":
+            self.api.send_message(
+                chat_id,
+                "University selection is fixed: the legacy portal is for Shahid Rajaee University.",
+                reply_markup=self._main_menu_markup(),
+            )
+        elif action == "menu:verbose":
+            self._begin_verbose_setup(chat_id, user_id)
+        elif action == "setup:cancel":
+            self._cancel_user_setup(chat_id, user_id)
+        else:
+            self._send_main_menu(chat_id, "That menu option expired. Choose an option below.")
+
     @staticmethod
     def _command_arguments(message: telebot.types.Message) -> str:
         parts = (message.text or "").split(maxsplit=1)
@@ -227,66 +313,59 @@ class TelegramBot:
             LOGGER.exception("Could not initialize Telegram user %s", self._user_id(message))
             self.api.send_message(message.chat.id, "Setup failed. Please try again later.")
             return
-        self.api.send_message(
+        self._send_main_menu(
             message.chat.id,
-            "Welcome to Samad Auto Reserve.\n"
-            "Configure your account with /credentials, then use "
-            "/setmeal <weekday> <meal> <exact dining hall name>.\n"
-            "Use /help to see all commands.",
+            "Welcome to Samad Auto Reserve. Choose an option below.",
         )
 
     def _handle_help(self, message: telebot.types.Message) -> None:
         if not self._require_private(message):
             return
+        self._send_help(message.chat.id)
+
+    def _send_help(self, chat_id: int) -> None:
         self.api.send_message(
-            message.chat.id,
-            "Commands:\n"
-            "/credentials - securely replace your Samad username and password\n"
-            "/verbose - enable or disable detailed diagnostics with the configured PIN\n"
-            "/setmeal <weekday> <meal> <dining hall> - set one exact place for a meal\n"
-            "/clearmeal <weekday> <meal> - remove one preference\n"
-            "/preferences - review your weekly meal settings\n"
-            "/schedule HH:MM - enable the Saturday weekly run at that Tehran time\n"
-            "/schedule off - disable automatic runs\n"
-            "/balance - check your Samad wallet\n"
-            "/run - manually run configured reservations\n"
-            "/forget - remove saved credentials and disable scheduling\n"
-            "/cancel - cancel an active setup prompt\n\n"
-            "Weekdays accept Saturday-Friday or Persian weekday names; meals accept "
-            "breakfast/lunch/dinner or صبحانه/ناهار/شام. Persian weekday names may "
-            "contain a space, e.g. /setmeal سه شنبه ناهار سلف مرکزی برادران.",
+            chat_id,
+            "Use the buttons below to manage credentials, check your balance, or run reservations. "
+            "Meal-grid and schedule menus are being added separately.",
+            reply_markup=self._main_menu_markup(),
         )
 
     def _handle_credentials(self, message: telebot.types.Message) -> None:
         if not self._require_private(message):
             return
-        user_id = self._user_id(message)
+        self._begin_credentials_setup(message.chat.id, self._user_id(message))
+
+    def _begin_credentials_setup(self, chat_id: int, user_id: int) -> None:
         try:
             self._ensure_user(user_id)
         except sqlite3.Error:
             LOGGER.exception("Could not initialize Telegram user %s", user_id)
-            self.api.send_message(message.chat.id, "Setup failed. Please try again later.")
+            self.api.send_message(chat_id, "Setup failed. Please try again later.")
             return
         with self._state_lock:
             self._usernames.pop(user_id, None)
             self._states[user_id] = "username"
         self.api.send_message(
-            message.chat.id,
+            chat_id,
             "Security notice: Telegram bot chats are not end-to-end encrypted. "
             "Continue only if you accept Telegram's chat privacy limits. "
             "Your password will be encrypted in local storage, and the password message "
             "will be deleted on a best-effort basis.\n\nSend your Samad username or student ID.",
+            reply_markup=self._cancel_markup(),
         )
 
     def _handle_cancel(self, message: telebot.types.Message) -> None:
         if not self._require_private(message):
             return
-        user_id = self._user_id(message)
+        self._cancel_user_setup(message.chat.id, self._user_id(message))
+
+    def _cancel_user_setup(self, chat_id: int, user_id: int) -> None:
         with self._state_lock:
             had_state = self._states.pop(user_id, None) is not None
             self._usernames.pop(user_id, None)
-        self.api.send_message(
-            message.chat.id,
+        self._send_main_menu(
+            chat_id,
             "Setup cancelled." if had_state else "There is no active setup to cancel.",
         )
 
@@ -310,18 +389,27 @@ class TelegramBot:
         if text.startswith("/"):
             self.api.send_message(
                 message.chat.id,
-                "Send the requested plain-text value or use /cancel.",
+                "Send the requested plain-text value or use the Cancel button.",
+                reply_markup=self._cancel_markup(),
             )
             return
         if state == "username":
             username = text.strip()
             if not username:
-                self.api.send_message(message.chat.id, "Username cannot be empty. Try again.")
+                self.api.send_message(
+                    message.chat.id,
+                    "Username cannot be empty. Try again.",
+                    reply_markup=self._cancel_markup(),
+                )
                 return
             with self._state_lock:
                 self._usernames[user_id] = username
                 self._states[user_id] = "password"
-            self.api.send_message(message.chat.id, "Now send your Samad password.")
+            self.api.send_message(
+                message.chat.id,
+                "Now send your Samad password.",
+                reply_markup=self._cancel_markup(),
+            )
             return
         if state == "password":
             self._save_password(message, text)
@@ -329,11 +417,14 @@ class TelegramBot:
     def _handle_verbose(self, message: Message) -> None:
         if not self._require_private(message):
             return
-        user_id = self._user_id(message)
+        self._begin_verbose_setup(message.chat.id, self._user_id(message))
+
+    def _begin_verbose_setup(self, chat_id: int, user_id: int) -> None:
         if self.settings.verbose_pin is None:
             self.api.send_message(
-                message.chat.id,
+                chat_id,
                 "Verbose diagnostics are not configured. Set VERBOSE_PIN to four digits in .env.",
+                reply_markup=self._main_menu_markup(),
             )
             return
         with self._state_lock:
@@ -342,13 +433,15 @@ class TelegramBot:
                 self._states[user_id] = "verbose_pin"
         if is_locked:
             self.api.send_message(
-                message.chat.id,
+                chat_id,
                 "Verbose PIN attempts are locked until the bot restarts.",
+                reply_markup=self._main_menu_markup(),
             )
             return
         self.api.send_message(
-            message.chat.id,
-            "Enter the 4-digit diagnostics PIN. Use /cancel to cancel.",
+            chat_id,
+            "Enter the 4-digit diagnostics PIN. Use the Cancel button to cancel.",
+            reply_markup=self._cancel_markup(),
         )
 
     def _handle_verbose_pin(
@@ -439,7 +532,10 @@ class TelegramBot:
         saved = False
         try:
             if not password.strip():
-                self.api.send_message(message.chat.id, "Password cannot be empty; start again with /credentials.")
+                self._send_main_menu(
+                    message.chat.id,
+                    "Password cannot be empty. Start credential setup again from the menu.",
+                )
                 return
             profile = self.repository.get_profile(user_id)
             university = profile.university if profile else self.settings.default_university
@@ -447,14 +543,17 @@ class TelegramBot:
             saved = True
         except (ValueError, sqlite3.Error):
             LOGGER.exception("Could not save credentials for Telegram user %s", user_id)
-            self.api.send_message(message.chat.id, "Could not save credentials. Please try again.")
+            self._send_main_menu(
+                message.chat.id,
+                "Could not save credentials. Please try again.",
+            )
         finally:
             deleted = self._delete_password_message(message)
 
         if saved and deleted:
-            self.api.send_message(message.chat.id, "Credentials saved securely.")
+            self._send_main_menu(message.chat.id, "Credentials saved securely.")
         elif saved:
-            self.api.send_message(
+            self._send_main_menu(
                 message.chat.id,
                 "Credentials were saved, but Telegram could not delete the password message. "
                 "Please delete it manually from this chat.",
@@ -582,19 +681,21 @@ class TelegramBot:
     def _handle_forget(self, message: telebot.types.Message) -> None:
         if not self._require_private(message):
             return
-        user_id = self._user_id(message)
+        self._forget_credentials(message.chat.id, self._user_id(message))
+
+    def _forget_credentials(self, chat_id: int, user_id: int) -> None:
         with self._state_lock:
             self._states.pop(user_id, None)
             self._usernames.pop(user_id, None)
         try:
             self.repository.remove_credentials(user_id)
         except (LookupError, sqlite3.Error):
-            self.api.send_message(message.chat.id, "No saved credentials were found.")
+            self._send_main_menu(chat_id, "No saved credentials were found.")
             return
         if self.on_schedule_changed is not None:
             self.on_schedule_changed()
-        self.api.send_message(
-            message.chat.id,
+        self._send_main_menu(
+            chat_id,
             "Saved credentials removed and automatic reservations disabled.",
         )
 
@@ -608,23 +709,28 @@ class TelegramBot:
         self,
         message: telebot.types.Message,
         check_balance: bool,
+        user_id: int | None = None,
     ) -> None:
         if not self._require_private(message):
             return
+        user_id = self._user_id(message) if user_id is None else user_id
         if self.reservation_service is None:
-            self.api.send_message(message.chat.id, "Reservation automation is not available.")
+            self._send_main_menu(
+                message.chat.id,
+                "Reservation automation is not available.",
+            )
             return
         try:
             if check_balance:
-                result = self.reservation_service.check_balance_for_user(self._user_id(message))
+                result = self.reservation_service.check_balance_for_user(user_id)
             else:
-                result = self.reservation_service.run_for_user(self._user_id(message))
+                result = self.reservation_service.run_for_user(user_id)
         except InsufficientBalanceError as error:
             LOGGER.warning(
                 "Insufficient Samad balance for Telegram user %s",
-                self._user_id(message),
+                user_id,
             )
-            self.api.send_message(
+            self._send_main_menu(
                 message.chat.id,
                 "اعتبار شما کم است، لطفاً شارژ کنید. "
                 f"هزینه لازم: {error.required_toman:,} تومان؛ "
@@ -632,31 +738,23 @@ class TelegramBot:
             )
             return
         except ReservationError as error:
-            LOGGER.exception("Samad operation failed for Telegram user %s", self._user_id(message))
-            self.api.send_message(message.chat.id, str(error))
+            LOGGER.exception("Samad operation failed for Telegram user %s", user_id)
+            self._send_main_menu(message.chat.id, str(error))
             return
         except sqlite3.Error:
-            LOGGER.exception("Samad operation storage failed for Telegram user %s", self._user_id(message))
-            self.api.send_message(message.chat.id, "Could not read or update local data. Please try again.")
+            LOGGER.exception("Samad operation storage failed for Telegram user %s", user_id)
+            self._send_main_menu(
+                message.chat.id,
+                "Could not read or update local data. Please try again.",
+            )
             return
-        self.api.send_message(message.chat.id, result)
+        self._send_main_menu(message.chat.id, result)
 
     def start_polling(self) -> None:
         self.api.set_my_commands(
             [
                 BotCommand("start", "Start setup"),
                 BotCommand("help", "Show help"),
-                BotCommand("credentials", "Set Samad credentials"),
-                BotCommand("verbose", "Toggle PIN-protected diagnostics"),
-                BotCommand("university", "Show the configured university"),
-                BotCommand("setmeal", "Set a meal preference"),
-                BotCommand("clearmeal", "Remove a meal preference"),
-                BotCommand("preferences", "Show meal preferences"),
-                BotCommand("schedule", "Set weekly reservation time"),
-                BotCommand("balance", "Check wallet balance"),
-                BotCommand("run", "Run reservations now"),
-                BotCommand("forget", "Remove saved credentials"),
-                BotCommand("cancel", "Cancel current prompt"),
             ]
         )
         self.api.infinity_polling(skip_pending=True)

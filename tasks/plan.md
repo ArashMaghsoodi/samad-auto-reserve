@@ -14,17 +14,17 @@ Add a private-chat inline menu for current bot actions, provide credential setup
 ## Task List
 
 ### Phase 1: Preference Memory
-- [ ] Task 1: Persist remembered dining halls independently from active preferences.
+- [x] Task 1: Persist remembered dining halls independently from active preferences.
 
 ### Phase 2: Menu and Credentials
-- [ ] Task 2: Add the inline main menu and callback navigation for current actions.
-- [ ] Task 3: Connect credential setup, cancellation, and completion to the menu.
-- [ ] Task 4: Update README guidance for the menu-first interface and deferred grid.
+- [x] Task 2: Add the inline main menu and callback navigation for current actions.
+- [x] Task 3: Connect credential setup, cancellation, and completion to the menu.
+- [x] Task 4: Update README guidance for the menu-first interface and deferred grid.
 
 ### Checkpoint: Review
-- [ ] Focused storage and Telegram tests pass.
-- [ ] Full suite is checked, accounting for the previously observed unrelated login-test failure.
-- [ ] No credential or user-entered values appear in callback data or logs.
+- [x] Focused storage and Telegram tests pass.
+- [x] Full suite is checked; the previously observed unrelated login-test failure remains.
+- [x] No credential or user-entered values appear in callback data or logs.
 
 ## Risks and Mitigations
 

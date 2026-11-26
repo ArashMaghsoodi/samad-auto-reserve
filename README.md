@@ -28,21 +28,17 @@ The bot collects Samad passwords through Telegram, which is not end-to-end encry
 
 ## Configuration
 
-See `.env.example` for supported environment variables. Account credentials, meal preferences, and weekly run time are managed through the Telegram bot. The portal is dedicated to Shahid Rajaee University, so university selection is not required.
+See `.env.example` for supported environment variables. Credentials and current bot actions are available from the Telegram inline menu. Meal preferences and weekly schedule changes remain available through legacy slash commands until the meal-grid menu is implemented. The portal is dedicated to Shahid Rajaee University, so university selection is not required.
 
-Set `VERBOSE_PIN` to a four-digit ASCII number to enable `/verbose`. The bot asks for this PIN in a private chat before toggling detailed diagnostics. Five incorrect attempts lock the PIN prompt for that Telegram user until the bot restarts. PIN input is deleted on a best-effort basis.
+Set `VERBOSE_PIN` to a four-digit ASCII number to enable diagnostics. The menu asks for this PIN in a private chat before toggling detailed browser logging. Five incorrect attempts lock the PIN prompt for that Telegram user until the bot restarts. PIN input is deleted on a best-effort basis.
 
-## Telegram commands
+## Telegram menu and compatibility commands
 
-- `/start` and `/help` show setup guidance and commands.
-- `/credentials` starts username/password entry. The bot warns that Telegram chats are not end-to-end encrypted and attempts to delete the password message.
-- `/verbose` asks for `VERBOSE_PIN` and toggles detailed browser diagnostics on or off.
-- `/university` explains that the legacy portal is fixed to Shahid Rajaee University.
-- `/setmeal <weekday> <meal> <exact dining hall name>` configures one meal; repeat for each day and meal.
-- `/clearmeal <weekday> <meal>` and `/preferences` update or review the weekly selections.
-- `/balance` checks the wallet; `/run` manually runs the configured reservations.
-- `/schedule HH:MM` configures the weekly Saturday run in Tehran time; `/schedule off` disables it.
-- `/forget` removes saved credentials and disables scheduling.
+- `/start` opens the inline-button menu. It provides credential setup, balance checks, manual runs, credential removal, help, university information, and diagnostics when configured.
+- Credential setup is private-chat-only. The bot warns that Telegram chats are not end-to-end encrypted, encrypts saved passwords locally, and attempts to delete the password message.
+- `/help` displays the menu guidance. Only `/start` and `/help` are listed in Telegram's command menu.
+- Existing slash commands remain available for compatibility, including `/setmeal`, `/clearmeal`, `/preferences`, and `/schedule`.
+- The new Sat-Wed Lunch/Dinner meal grid and live food/hall fetching are not part of this iteration.
 
 ## Reservation behavior
 
@@ -52,7 +48,7 @@ Use only with an account you are authorized to access. The automation opens the 
 
 The automation uses the secure `https://food.sru.ac.ir/index.rose` entry point and upgrades same-host HTTP navigation and form requests to HTTPS before sending them. It blocks unsupported login actions and prevents secure portal POST redirects from reaching HTTP or off-host destinations. It never bypasses Chromium's insecure-form warning with "Send anyway," and it does not bypass captchas or other verification. Validate the current login, meal table, prices, and post-confirmation state with an authorized account before enabling unattended runs. Existing `.env` files should set `SAMAD_BASE_URL=https://food.sru.ac.ir` if they still point at `samad.app`.
 
-Verbose diagnostics include browser request methods, response statuses, safe page paths, and navigation milestones. They omit credentials, request and response bodies, URL query strings, and browser console/error message contents. Logs are written to the configured process output; disable diagnostics with `/verbose` when finished.
+Verbose diagnostics include browser request methods, response statuses, safe page paths, and navigation milestones. They omit credentials, request and response bodies, URL query strings, and browser console/error message contents. Logs are written to the configured process output; disable diagnostics from the menu or with `/verbose` when finished.
 
 ## Tests
 
