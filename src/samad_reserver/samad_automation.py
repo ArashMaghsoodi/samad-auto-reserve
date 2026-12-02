@@ -2,10 +2,13 @@ from contextlib import contextmanager
 import json
 import logging
 import os
+import re
 import time
+from datetime import date, datetime, timedelta
 from threading import Lock
 from typing import Iterator
 from urllib.parse import urljoin, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import (
     ConsoleMessage,
@@ -22,10 +25,21 @@ from playwright.sync_api import (
 )
 
 from samad_reserver.config import LEGACY_PORTAL_HOST, validate_samad_base_url
-from samad_reserver.domain import Credentials, MealPreference, Weekday
-from samad_reserver.errors import ReservationError
+from samad_reserver.domain import (
+    Credentials,
+    DiningHall,
+    Meal,
+    MealAction,
+    MealPreference,
+    PendingMealChange,
+    PortalMeal,
+    Weekday,
+)
+from samad_reserver.errors import InsufficientBalanceError, ReservationError
 from samad_reserver.reservation import (
+    BatchMealChangeReport,
     MealAvailability,
+    MealChangeOutcome,
     ReservationOutcome,
     ReservationReport,
     parse_toman_amount,
@@ -37,6 +51,7 @@ from samad_reserver.reservation import (
 _RESERVED_MARKERS = ("لغو رزرو", "رزرو شده", "رزرو ثبت شده")
 _CONFIRM_LABELS = ("تأیید", "تایید", "بله", "رزرو")
 _CREDIT_PAGE_PATH = "/nurture/user/credit/charge/view.rose"
+_RESERVATION_PAGE_PATH = "/nurture/user/multi/reserve/reserve.rose"
 LOGGER = logging.getLogger(__name__)
 _PLAYWRIGHT_DRIVER_START_LOCK = Lock()
 _SECURE_FORM_SUBMISSION_GUARD = """
@@ -230,6 +245,266 @@ class SamadAutomation:
                 required_toman=plan.required_toman,
                 outcomes=outcomes,
             )
+
+    def apply_pending_meal_changes(
+        self,
+        credentials: Credentials,
+        changes: list[PendingMealChange],
+    ) -> BatchMealChangeReport:
+        if not changes:
+            raise ReservationError("There are no staged meal changes to apply")
+        for change in changes:
+            self._validate_week_start(change.week_start)
+            if (
+                change.action is MealAction.RESERVE
+                and change.price_toman is None
+            ):
+                raise ReservationError(
+                    "A staged reservation has no verified price; refresh the meal list first"
+                )
+
+        ordered = sorted(
+            changes,
+            key=lambda item: (
+                item.week_start,
+                item.dining_hall_value,
+                item.weekday,
+                item.meal.value,
+            ),
+        )
+        LOGGER.debug("Applying %d staged meal changes", len(ordered))
+        with self._open_page() as page:
+            self._login(page, credentials)
+            balance_toman = self._read_wallet_balance(page)
+            self._return_to_dashboard(page)
+            first_change = ordered[0]
+            self._open_food_menu(page)
+            self._select_dining_hall_by_value(
+                page,
+                first_change.dining_hall_value,
+            )
+            self._continue_hall_selection(page, required=True)
+            self._wait_for_portal_reservation_page(page)
+            current_hall = first_change.dining_hall_value
+            current_week = first_change.week_start
+            self._select_portal_week(page, current_week)
+
+            outcomes_by_change: dict[PendingMealChange, MealChangeOutcome] = {}
+            prepared: list[PendingMealChange] = []
+            required_toman = 0
+            for index, change in enumerate(ordered):
+                try:
+                    current_hall, current_week = self._select_change_context(
+                        page,
+                        change,
+                        current_hall,
+                        current_week,
+                    )
+                    availability = self._inspect_staged_meal_change(page, change)
+                except ReservationError as error:
+                    outcomes_by_change[change] = MealChangeOutcome(
+                        change,
+                        "failed",
+                        str(error),
+                    )
+                    for remaining in ordered[index + 1 :]:
+                        outcomes_by_change[remaining] = MealChangeOutcome(
+                            remaining,
+                            "skipped",
+                            "Preflight stopped after an earlier validation failure",
+                        )
+                    return self._build_batch_report(
+                        ordered,
+                        outcomes_by_change,
+                        balance_toman,
+                        required_toman,
+                    )
+
+                if change.action is MealAction.RESERVE:
+                    if availability.already_reserved:
+                        outcomes_by_change[change] = MealChangeOutcome(
+                            change,
+                            "already_reserved",
+                        )
+                    else:
+                        required_toman += availability.price_toman
+                        prepared.append(change)
+                elif not availability.already_reserved:
+                    outcomes_by_change[change] = MealChangeOutcome(
+                        change,
+                        "already_unreserved",
+                    )
+                else:
+                    prepared.append(change)
+
+            if required_toman > balance_toman:
+                raise InsufficientBalanceError(required_toman, balance_toman)
+
+            for index, change in enumerate(prepared):
+                try:
+                    current_hall, current_week = self._select_change_context(
+                        page,
+                        change,
+                        current_hall,
+                        current_week,
+                    )
+                    outcomes_by_change[change] = self._apply_staged_meal_change(
+                        page,
+                        change,
+                    )
+                except ReservationError as error:
+                    outcomes_by_change[change] = MealChangeOutcome(
+                        change,
+                        "failed",
+                        str(error),
+                    )
+                    for remaining in prepared[index + 1 :]:
+                        outcomes_by_change[remaining] = MealChangeOutcome(
+                            remaining,
+                            "skipped",
+                            "Run stopped after an earlier portal failure",
+                        )
+                    break
+
+            return self._build_batch_report(
+                ordered,
+                outcomes_by_change,
+                balance_toman,
+                required_toman,
+            )
+
+    def _select_change_context(
+        self,
+        page: Page,
+        change: PendingMealChange,
+        current_hall: str,
+        current_week: str,
+    ) -> tuple[str, str]:
+        if change.dining_hall_value != current_hall:
+            self._select_dining_hall_by_value(page, change.dining_hall_value)
+            self._continue_hall_selection(page)
+            self._wait_for_portal_reservation_page(page)
+            self._wait_for_reservation_table(page)
+            self._select_portal_week(page, change.week_start)
+            return change.dining_hall_value, change.week_start
+        if change.week_start != current_week:
+            self._select_portal_week(page, change.week_start)
+            return current_hall, change.week_start
+        return current_hall, current_week
+
+    def _inspect_staged_meal_change(
+        self,
+        page: Page,
+        change: PendingMealChange,
+    ) -> MealAvailability:
+        preference = MealPreference(
+            change.weekday,
+            change.meal,
+            change.dining_hall_label,
+        )
+        cell = self._reservation_cell(page, preference)
+        cell_text = cell.inner_text()
+        availability = self._read_meal_availability(page, preference)
+        if availability is None and change.action is MealAction.UNRESERVE:
+            return MealAvailability(
+                change.weekday,
+                change.meal,
+                change.dining_hall_label,
+                0,
+                already_reserved=False,
+            )
+
+        food_text = cell_text
+        for marker in _RESERVED_MARKERS:
+            food_text = food_text.replace(marker, "")
+        food_label = self._normalize_food_label(
+            food_text,
+            change.dining_hall_raw_label,
+        )
+        if food_label != change.food_label:
+            raise ReservationError(
+                "The staged dish no longer matches the portal meal cell"
+            )
+
+        if availability is None:
+            raise ReservationError(
+                f"The {change.meal.persian_label} is no longer available"
+            )
+        if (
+            change.action is MealAction.RESERVE
+            and not availability.already_reserved
+            and availability.price_toman != change.price_toman
+        ):
+            raise ReservationError(
+                "The meal price changed after staging; refresh and review the meal first"
+            )
+        return availability
+
+    def _apply_staged_meal_change(
+        self,
+        page: Page,
+        change: PendingMealChange,
+    ) -> MealChangeOutcome:
+        current = self._inspect_staged_meal_change(page, change)
+        if change.action is MealAction.RESERVE and current.already_reserved:
+            return MealChangeOutcome(change, "already_reserved")
+        if change.action is MealAction.UNRESERVE and not current.already_reserved:
+            return MealChangeOutcome(change, "already_unreserved")
+
+        preference = MealPreference(
+            change.weekday,
+            change.meal,
+            change.dining_hall_label,
+        )
+        cell = self._reservation_cell(page, preference)
+        checkboxes = cell.get_by_role("checkbox")
+        visible_checkboxes = [
+            checkboxes.nth(index)
+            for index in range(checkboxes.count())
+            if checkboxes.nth(index).is_visible()
+        ]
+        if len(visible_checkboxes) != 1:
+            raise ReservationError(
+                "The portal did not expose one selectable checkbox for the staged meal"
+            )
+        checkbox = visible_checkboxes[0]
+        if not checkbox.is_enabled():
+            raise ReservationError("The staged meal checkbox is no longer enabled")
+        self._click_unique(
+            checkbox,
+            f"checkbox for {change.meal.persian_label}",
+        )
+        confirm_button = page.get_by_role("button", name="تایید", exact=True)
+        if self._visible_count(confirm_button) == 0:
+            confirm_button = page.get_by_role("button", name="تأیید", exact=True)
+        self._click_unique(confirm_button, "legacy portal meal-change confirmation button")
+        self._confirm_reservation_if_requested(page)
+
+        refreshed = self._inspect_staged_meal_change(page, change)
+        if change.action is MealAction.RESERVE:
+            if not refreshed.already_reserved:
+                raise ReservationError("The portal did not confirm the staged reservation")
+            return MealChangeOutcome(change, "reserved")
+        if refreshed.already_reserved:
+            raise ReservationError("The portal did not confirm the reservation cancellation")
+        return MealChangeOutcome(change, "unreserved")
+
+    @staticmethod
+    def _build_batch_report(
+        ordered: list[PendingMealChange],
+        outcomes_by_change: dict[PendingMealChange, MealChangeOutcome],
+        balance_toman: int,
+        required_toman: int,
+    ) -> BatchMealChangeReport:
+        return BatchMealChangeReport(
+            balance_toman=balance_toman,
+            required_toman=required_toman,
+            outcomes=[
+                outcomes_by_change[change]
+                for change in ordered
+                if change in outcomes_by_change
+            ],
+        )
 
     @contextmanager
     def _open_page(self) -> Iterator[Page]:
@@ -621,19 +896,15 @@ class SamadAutomation:
         return True
 
     def _select_legacy_interface(self, page: Page) -> None:
-        old_version_button = page.get_by_role(
-            "button",
-            name="ادامه با نسخه قدیمی",
-            exact=True,
-        )
+        old_version_choice = page.get_by_text("ادامه با نسخه قدیمی", exact=True)
         try:
-            old_version_button.wait_for(
+            old_version_choice.wait_for(
                 state="visible",
                 timeout=self.legacy_prompt_timeout_ms,
             )
         except PlaywrightTimeoutError:
             return
-        self._click_unique(old_version_button, "continue with old version button")
+        self._click_unique(old_version_choice, "continue with old version choice")
 
     def _legacy_login_inputs(self, page: Page) -> tuple[Locator, Locator]:
         username_inputs = page.locator("#username:visible")
@@ -709,6 +980,29 @@ class SamadAutomation:
             self._food_reservation_card(page),
             "food reservation card",
         )
+        hall_selector = page.locator("#selectself_selfListId")
+        try:
+            hall_selector.wait_for(
+                state="visible",
+                timeout=self.legacy_prompt_timeout_ms,
+            )
+        except PlaywrightTimeoutError:
+            self._select_legacy_interface(page)
+        try:
+            hall_selector.wait_for(
+                state="visible",
+                timeout=self.timeout_ms,
+            )
+            hall_selector.locator(
+                "option[value]:not([value='']):not([value='-1'])"
+            ).first.wait_for(
+                state="attached",
+                timeout=self.timeout_ms,
+            )
+        except PlaywrightTimeoutError as error:
+            raise ReservationError(
+                "The portal dining-hall selector and options did not load"
+            ) from error
 
     def _food_reservation_card(self, page: Page) -> Locator:
         return self._dashboard_card(page, "رزرو غذا", "food reservation card")
@@ -745,6 +1039,316 @@ class SamadAutomation:
     def _read_wallet_balance(self, page: Page) -> int:
         self._open_credit_page(page)
         return parse_wallet_balance(page.locator("body").inner_text())
+
+    def fetch_dining_halls(self, credentials: Credentials) -> list[DiningHall]:
+        LOGGER.debug("Fetching the portal dining-hall catalog")
+        with self._open_page() as page:
+            self._login(page, credentials)
+            self._open_food_menu(page)
+            halls = self._read_dining_halls(page)
+        LOGGER.debug("Fetched %d portal dining halls", len(halls))
+        return halls
+
+    def fetch_week_meals(
+        self,
+        credentials: Credentials,
+        halls: list[DiningHall],
+        week_start: str,
+    ) -> list[PortalMeal]:
+        if not halls:
+            raise ReservationError("Fetch the dining-hall catalog before loading meals")
+        self._validate_week_start(week_start)
+
+        LOGGER.debug(
+            "Fetching meal and reservation state for %d halls in week %s",
+            len(halls),
+            week_start,
+        )
+        with self._open_page() as page:
+            self._login(page, credentials)
+            self._open_food_menu(page)
+            self._select_dining_hall_by_value(page, halls[0].portal_value)
+            self._continue_hall_selection(page, required=True)
+            self._wait_for_portal_reservation_page(page)
+            self._select_portal_week(page, week_start)
+
+            meals = []
+            common_food_by_slot: dict[tuple[int, Meal], str] = {}
+            for index, hall in enumerate(halls):
+                if index:
+                    self._select_dining_hall_by_value(page, hall.portal_value)
+                    self._continue_hall_selection(page)
+                    self._wait_for_portal_reservation_page(page)
+                    self._wait_for_reservation_table(page)
+                    self._select_portal_week(page, week_start)
+                hall_meals = self._read_hall_meals(page, hall, week_start)
+                for meal in hall_meals:
+                    slot = (meal.weekday, meal.meal)
+                    known_food = common_food_by_slot.get(slot)
+                    if known_food is not None and known_food != meal.food_label:
+                        raise ReservationError(
+                            "The portal meal menu differed across dining halls; "
+                            "refusing to merge ambiguous choices"
+                        )
+                    common_food_by_slot[slot] = meal.food_label
+                meals.extend(hall_meals)
+
+        if not meals:
+            raise ReservationError("The portal returned no Saturday-Wednesday meals")
+        return meals
+
+    def _read_dining_halls(self, page: Page) -> list[DiningHall]:
+        selects = page.locator("select:visible")
+        matching_selects: list[list[DiningHall]] = []
+        for select_index in range(selects.count()):
+            select = selects.nth(select_index)
+            options = select.locator("option")
+            halls = []
+            for option_index in range(options.count()):
+                option = options.nth(option_index)
+                portal_value = option.get_attribute("value") or ""
+                raw_label = option.inner_text()
+                normalized_label = self._normalize(raw_label)
+                if (
+                    not portal_value.strip()
+                    or portal_value == "-1"
+                    or not raw_label.strip()
+                    or normalized_label.startswith("انتخاب")
+                    or re.fullmatch(r"[0-9۰-۹٠-٩]+", raw_label.strip())
+                ):
+                    continue
+                display_label = self._normalize_hall_label(raw_label)
+                halls.append(
+                    DiningHall(
+                        portal_value=portal_value,
+                        raw_label=raw_label,
+                        display_label=display_label,
+                    )
+                )
+            if halls:
+                matching_selects.append(halls)
+
+        if len(matching_selects) != 1:
+            raise ReservationError(
+                f"Expected one visible dining-hall selector, found {len(matching_selects)}"
+            )
+        halls = matching_selects[0]
+        if len({hall.portal_value for hall in halls}) != len(halls):
+            raise ReservationError("The portal dining-hall selector has duplicate values")
+        return halls
+
+    def _select_dining_hall_by_value(self, page: Page, portal_value: str) -> None:
+        selects = page.locator("select:visible")
+        matching_selects = []
+        for select_index in range(selects.count()):
+            select = selects.nth(select_index)
+            options = select.locator("option")
+            matching_values = [
+                options.nth(option_index).get_attribute("value")
+                for option_index in range(options.count())
+            ]
+            if portal_value in matching_values:
+                matching_selects.append(select)
+        if len(matching_selects) != 1:
+            raise ReservationError(
+                "Could not identify exactly one visible dining-hall selector "
+                f"for portal value {portal_value!r}"
+            )
+
+        select = matching_selects[0]
+        try:
+            current_value = select.locator("option:checked").get_attribute("value")
+            if current_value != portal_value:
+                select.select_option(value=portal_value, timeout=self.timeout_ms)
+        except PlaywrightError as error:
+            raise ReservationError(
+                "Could not select the requested portal dining hall"
+            ) from error
+
+    def _read_hall_meals(
+        self,
+        page: Page,
+        hall: DiningHall,
+        week_start: str,
+    ) -> list[PortalMeal]:
+        meals = []
+        for weekday in range(5):
+            for meal in (Meal.LUNCH, Meal.DINNER):
+                cell = self._reservation_cell(
+                    page,
+                    MealPreference(weekday, meal, hall.display_label),
+                )
+                raw_food_label = cell.inner_text().strip()
+                normalized_cell_text = self._normalize(raw_food_label)
+                checkboxes = cell.get_by_role("checkbox")
+                visible_checkboxes = [
+                    checkboxes.nth(index)
+                    for index in range(checkboxes.count())
+                    if checkboxes.nth(index).is_visible()
+                ]
+                if len(visible_checkboxes) > 1:
+                    raise ReservationError(
+                        f"The {meal.persian_label} cell has multiple reservation checkboxes"
+                    )
+
+                reserved = any(
+                    self._normalize(marker) in normalized_cell_text
+                    for marker in _RESERVED_MARKERS
+                )
+                checkbox = visible_checkboxes[0] if visible_checkboxes else None
+                if checkbox is not None:
+                    reserved = reserved or checkbox.is_checked()
+                elif not reserved:
+                    continue
+
+                if checkbox is not None and not checkbox.is_enabled() and not reserved:
+                    continue
+
+                food_label = self._normalize_food_label(
+                    raw_food_label,
+                    hall.raw_label,
+                )
+                food_value = (
+                    checkbox.get_attribute("value")
+                    or checkbox.get_attribute("name")
+                    or food_label
+                    if checkbox is not None
+                    else food_label
+                )
+                price_toman = (
+                    None
+                    if reserved
+                    else parse_toman_amount(raw_food_label)
+                )
+                meals.append(
+                    PortalMeal(
+                        week_start=week_start,
+                        weekday=weekday,
+                        meal=meal,
+                        dining_hall_value=hall.portal_value,
+                        dining_hall_raw_label=hall.raw_label,
+                        dining_hall_label=hall.display_label,
+                        food_value=food_value,
+                        food_raw_label=raw_food_label,
+                        food_label=food_label,
+                        available=True,
+                        reserved=reserved,
+                        price_toman=price_toman,
+                    )
+                )
+        return meals
+
+    @staticmethod
+    def _validate_week_start(week_start: str) -> date:
+        try:
+            parsed = date.fromisoformat(week_start)
+        except (TypeError, ValueError) as error:
+            raise ReservationError("The requested portal week must start on a Saturday") from error
+        if parsed.isoformat() != week_start or parsed.weekday() != 5:
+            raise ReservationError("The requested portal week must start on a Saturday")
+        return parsed
+
+    @staticmethod
+    def _current_week_start() -> date:
+        today = datetime.now(ZoneInfo("Asia/Tehran")).date()
+        return today - timedelta(days=(today.weekday() - 5) % 7)
+
+    def _select_portal_week(self, page: Page, week_start: str) -> None:
+        target_week = self._validate_week_start(week_start)
+        current_week = self._current_week_start()
+        week_delta = (target_week - current_week).days
+        if week_delta % 7:
+            raise ReservationError("The requested portal date is not a Saturday week start")
+
+        current_button = page.get_by_role("button", name="هفته جاری", exact=True)
+        self._click_unique(current_button, "current week button")
+        direction = "next" if week_delta > 0 else "previous"
+        for _ in range(abs(week_delta) // 7):
+            self._click_unique(
+                self._week_navigation_button(page, direction),
+                f"{direction} week button",
+            )
+            self._wait_for_reservation_table(page)
+
+    def _week_navigation_button(self, page: Page, direction: str) -> Locator:
+        if direction == "previous":
+            indicators = ("قبلی", "قبل", "گذشته", "previous", "prev", "left", "arrowleft")
+        elif direction == "next":
+            indicators = ("بعدی", "بعد", "آینده", "next", "right", "arrowright")
+        else:
+            raise ValueError("week direction must be previous or next")
+
+        controls = page.locator(
+            "a:visible, button:visible, [role='button']:visible, "
+            "input[type='button']:visible, input[type='image']:visible"
+        )
+        matches = []
+        for index in range(controls.count()):
+            control = controls.nth(index)
+            attributes = [
+                control.get_attribute(name) or ""
+                for name in ("aria-label", "title", "value", "id", "class", "src", "alt")
+            ]
+            for image_index in range(control.locator("img").count()):
+                image = control.locator("img").nth(image_index)
+                attributes.extend(
+                    image.get_attribute(name) or ""
+                    for name in ("src", "alt", "title", "class")
+                )
+            attributes.append(control.inner_text())
+            description = self._normalize(" ".join(attributes))
+            if any(indicator in description for indicator in indicators):
+                matches.append(control)
+        if len(matches) != 1:
+            raise ReservationError(
+                f"Expected one {direction} week control, found {len(matches)}"
+            )
+        return matches[0]
+
+    @staticmethod
+    def _normalize_hall_label(value: str) -> str:
+        normalized = re.sub(r"\s*[-–—]\s*[0-9۰-۹٠-٩]+\s*$", "", value.strip())
+        return normalized.strip()
+
+    @classmethod
+    def _normalize_food_label(
+        cls,
+        value: str,
+        hall_label: str | None = None,
+    ) -> str:
+        cleaned_value = re.sub(
+            r"(?:قیمت|هزینه)\s*[\d,٬،۰-۹٠-٩]*\s*(?:ریال|تومان|تومن)?",
+            " ",
+            value,
+        )
+        cleaned_value = re.sub(
+            r"[\d,٬،۰-۹٠-٩]+\s*(?:ریال|تومان|تومن)",
+            " ",
+            cleaned_value,
+        )
+        parts = [
+            part.strip()
+            for part in re.split(r"[/|]", cleaned_value)
+            if part.strip()
+        ]
+        hall_labels = {cls._normalize(hall_label)} if hall_label else set()
+        food_parts = []
+        for index, part in enumerate(parts):
+            normalized_part = cls._normalize(part)
+            if re.fullmatch(r"[0-9۰-۹٠-٩]+", part):
+                continue
+            if re.search(r"قیمت|هزینه|ریال|تومان|تومن", part):
+                continue
+            if re.match(r"^نوع\s*[0-9۰-۹٠-٩]+(?:\s|$)", part):
+                continue
+            if index == 0 and (
+                normalized_part in hall_labels or normalized_part.startswith("سلف")
+            ):
+                continue
+            food_parts.append(part)
+        if not food_parts:
+            raise ReservationError("Could not identify a meal name in the portal cell")
+        return food_parts[-1].strip()
 
     def _return_to_dashboard(self, page: Page) -> None:
         try:
@@ -868,6 +1472,17 @@ class SamadAutomation:
                 "The legacy portal weekly reservation table did not load"
             ) from error
         self._reservation_table(page)
+
+    def _wait_for_portal_reservation_page(self, page: Page) -> None:
+        try:
+            page.wait_for_url(
+                lambda url: urlsplit(url).path == _RESERVATION_PAGE_PATH,
+                timeout=self.timeout_ms,
+            )
+        except PlaywrightTimeoutError as error:
+            raise ReservationError(
+                "The legacy portal did not open the weekly reservation page"
+            ) from error
 
     def _inspect_preference(
         self,
@@ -1011,7 +1626,7 @@ class SamadAutomation:
             if cells.count() <= max(day_columns[0], meal_columns[0]):
                 continue
             row_day = self._normalize_day(cells.nth(day_columns[0]).inner_text())
-            if day_label in row_day:
+            if self._day_label_matches(row_day, day_label):
                 matching_rows.append(row)
         if len(matching_rows) != 1:
             raise ReservationError(
@@ -1127,3 +1742,15 @@ class SamadAutomation:
             for character in cls._normalize(value)
             if not character.isspace() and character != "\u200c"
         )
+
+    @staticmethod
+    def _day_label_matches(row_day: str, day_label: str) -> bool:
+        start = row_day.find(day_label)
+        while start >= 0:
+            end = start + len(day_label)
+            before_is_letter = start > 0 and row_day[start - 1].isalpha()
+            after_is_letter = end < len(row_day) and row_day[end].isalpha()
+            if not before_is_letter and not after_is_letter:
+                return True
+            start = row_day.find(day_label, start + 1)
+        return False

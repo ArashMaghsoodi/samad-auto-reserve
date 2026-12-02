@@ -2,7 +2,7 @@ import re
 from dataclasses import dataclass
 from typing import Iterable
 
-from samad_reserver.domain import Meal, MealPreference
+from samad_reserver.domain import Meal, MealPreference, PendingMealChange
 from samad_reserver.errors import InsufficientBalanceError, ReservationError
 
 _DIGIT_TRANSLATION = str.maketrans(
@@ -97,6 +97,96 @@ class ReservationReport:
             if outcome.detail:
                 line += f" ({outcome.detail})"
             lines.append(line)
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class MealChangeOutcome:
+    change: PendingMealChange
+    status: str
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in {
+            "reserved",
+            "unreserved",
+            "already_reserved",
+            "already_unreserved",
+            "failed",
+            "skipped",
+        }:
+            raise ValueError("unsupported pending meal change outcome")
+
+    @property
+    def is_confirmed(self) -> bool:
+        return self.status in {
+            "reserved",
+            "unreserved",
+            "already_reserved",
+            "already_unreserved",
+        }
+
+
+@dataclass(frozen=True)
+class BatchMealChangeReport:
+    balance_toman: int
+    required_toman: int
+    outcomes: list[MealChangeOutcome]
+
+    @property
+    def run_status(self) -> str:
+        if any(outcome.status in {"failed", "skipped"} for outcome in self.outcomes):
+            return "partial_failure"
+        return "completed"
+
+    @property
+    def confirmed_changes(self) -> list[PendingMealChange]:
+        return [
+            outcome.change
+            for outcome in self.outcomes
+            if outcome.is_confirmed
+        ]
+
+    def to_message(self) -> str:
+        status_labels = {
+            "reserved": "رزرو شد",
+            "unreserved": "لغو رزرو شد",
+            "already_reserved": "از قبل رزرو شده بود",
+            "already_unreserved": "از قبل لغو شده بود",
+            "failed": "خطا",
+            "skipped": "انجام نشد",
+        }
+        counts = {
+            status: sum(outcome.status == status for outcome in self.outcomes)
+            for status in status_labels
+        }
+        lines = [
+            "نتیجه تغییرات رزرو",
+            f"اعتبار اولیه: {self.balance_toman:,} تومان",
+            f"هزینه رزروهای جدید: {self.required_toman:,} تومان",
+        ]
+        lines.extend(
+            f"{status_labels[status]}: {count}"
+            for status, count in counts.items()
+            if count and status not in {"failed", "skipped"}
+        )
+        for outcome in self.outcomes:
+            if outcome.status not in {"failed", "skipped"}:
+                continue
+            change = outcome.change
+            day_label = {
+                0: "شنبه",
+                1: "یکشنبه",
+                2: "دوشنبه",
+                3: "سه‌شنبه",
+                4: "چهارشنبه",
+            }[change.weekday]
+            detail = f" — {outcome.detail}" if outcome.detail else ""
+            lines.append(
+                f"{day_label} {change.meal.persian_label} "
+                f"({change.week_start}, {change.dining_hall_label}): "
+                f"{status_labels[outcome.status]}{detail}"
+            )
         return "\n".join(lines)
 
 

@@ -1,14 +1,26 @@
 import os
 import unittest
 from contextlib import nullcontext
+from datetime import timedelta
 from unittest.mock import Mock, patch
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Route
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from samad_reserver.domain import Meal, MealPreference
-from samad_reserver.errors import ReservationError
+from samad_reserver.domain import (
+    DiningHall,
+    Meal,
+    MealAction,
+    MealPreference,
+    PendingMealChange,
+    PortalMeal,
+)
+from samad_reserver.errors import InsufficientBalanceError, ReservationError
+from samad_reserver.reservation import (
+    MealAvailability,
+    MealChangeOutcome,
+)
 from samad_reserver.samad_automation import (
     SamadAutomation,
     _playwright_with_system_ca,
@@ -91,6 +103,447 @@ class LegacyPortalLoginTests(unittest.TestCase):
     def test_refuses_the_new_samad_portal_host(self) -> None:
         with self.assertRaisesRegex(ValueError, "food.sru.ac.ir"):
             SamadAutomation(base_url="https://samad.app")
+
+    def test_normalizes_portal_hall_and_meal_display_labels(self) -> None:
+        self.assertEqual(
+            self.automation._normalize_hall_label("حافظ - ۳"),
+            "حافظ",
+        )
+        self.assertEqual(
+            self.automation._normalize_food_label(
+                "سلف مرکزی برادران / نوع 1 پرهزینه / "
+                "چلو خورشت قیمه سیب زمینی / / 1"
+            ),
+            "چلو خورشت قیمه سیب زمینی",
+        )
+        self.assertEqual(
+            self.automation._normalize_food_label(
+                "نوع 1 پرهزینه | خوراک سالاد الویه |"
+            ),
+            "خوراک سالاد الویه",
+        )
+
+    def test_reads_hall_options_with_raw_portal_values(self) -> None:
+        page_markup = """
+            <select name="selectedSelfDefIdCombo" id="selectself_selfListId">
+                <option value="-1">----</option>
+                <option value="16">خوابگاه رضوان - 16</option>
+                <option value="1">سلف مرکزی برادران - 1</option>
+                <option value="3">حافظ - 3</option>
+                <option value="4">طرشت - 4</option>
+                <option value="5">ازگل - 5</option>
+                <option value="6">اختیاریه - 6</option>
+            </select>
+        """
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            halls = self.automation._read_dining_halls(page)
+
+        self.assertEqual(
+            halls,
+            [
+                DiningHall("16", "خوابگاه رضوان - 16", "خوابگاه رضوان"),
+                DiningHall("1", "سلف مرکزی برادران - 1", "سلف مرکزی برادران"),
+                DiningHall("3", "حافظ - 3", "حافظ"),
+                DiningHall("4", "طرشت - 4", "طرشت"),
+                DiningHall("5", "ازگل - 5", "ازگل"),
+                DiningHall("6", "اختیاریه - 6", "اختیاریه"),
+            ],
+        )
+
+    def test_waits_for_the_portal_hall_selector_after_opening_food_menu(self) -> None:
+        page_markup = """
+            <button type="button" onclick="
+                setTimeout(() => {
+                    const select = document.createElement('select');
+                    select.name = 'selectedSelfDefIdCombo';
+                    select.id = 'selectself_selfListId';
+                    select.innerHTML = `<option value='-1'>----</option>`;
+                    document.body.append(select);
+                    setTimeout(() => {
+                        select.insertAdjacentHTML(
+                            'beforeend',
+                            `<option value='1'>سلف مرکزی برادران - 1</option>`
+                        );
+                    }, 250);
+                }, 100);
+            ">رزرو غذا</button>
+        """
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            self.automation._open_food_menu(page)
+            halls = self.automation._read_dining_halls(page)
+
+        self.assertEqual(
+            halls,
+            [
+                DiningHall(
+                    "1",
+                    "سلف مرکزی برادران - 1",
+                    "سلف مرکزی برادران",
+                )
+            ],
+        )
+
+    def test_does_not_reselect_the_interface_after_opening_food_menu(self) -> None:
+        page_markup = """
+            <button type="button" onclick="
+                const select = document.createElement('select');
+                select.id = 'selectself_selfListId';
+                select.innerHTML = `<option value='1'>سلف مرکزی برادران - 1</option>`;
+                document.body.append(select);
+                const choice = document.createElement('a');
+                choice.textContent = 'ادامه با نسخه قدیمی';
+                choice.href = '#login';
+                choice.onclick = event => {
+                    event.preventDefault();
+                    select.remove();
+                    document.body.insertAdjacentHTML(
+                        'beforeend',
+                        `<form class='login-input-container'></form>`
+                    );
+                };
+                document.body.append(choice);
+            ">رزرو غذا</button>
+        """
+        self.automation.timeout_ms = 1_000
+        self.automation.legacy_prompt_timeout_ms = 1_000
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            self.automation._open_food_menu(page)
+
+            self.assertEqual(page.locator("#selectself_selfListId").count(), 1)
+            self.assertEqual(page.locator(".login-input-container").count(), 0)
+
+    def test_continues_to_legacy_portal_when_food_menu_shows_version_prompt(self) -> None:
+        page_markup = """
+            <button type="button" onclick="
+                const prompt = document.createElement('div');
+                prompt.innerHTML = `<a href='#legacy'>ادامه با نسخه قدیمی</a>`;
+                prompt.querySelector('a').onclick = event => {
+                    event.preventDefault();
+                    const select = document.createElement('select');
+                    select.id = 'selectself_selfListId';
+                    select.innerHTML = `
+                        <option value='-1'>----</option>
+                        <option value='1'>سلف مرکزی برادران - 1</option>
+                    `;
+                    document.body.append(select);
+                };
+                document.body.append(prompt);
+            ">رزرو غذا</button>
+        """
+        self.automation.timeout_ms = 5_000
+        self.automation.legacy_prompt_timeout_ms = 100
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            self.automation._open_food_menu(page)
+            halls = self.automation._read_dining_halls(page)
+
+        self.assertEqual(
+            halls,
+            [
+                DiningHall(
+                    "1",
+                    "سلف مرکزی برادران - 1",
+                    "سلف مرکزی برادران",
+                )
+            ],
+        )
+
+    def test_selects_a_dining_hall_by_its_exact_portal_value(self) -> None:
+        page_markup = """
+            <select id="hall">
+                <option value="hall-1">سلف مرکزی برادران - 1</option>
+                <option value="hall-3">حافظ - ۳</option>
+            </select>
+        """
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            self.automation._select_dining_hall_by_value(page, "hall-3")
+
+            selected_value = page.locator("#hall").locator("option:checked").get_attribute(
+                "value"
+            )
+
+        self.assertEqual(selected_value, "hall-3")
+
+    def test_selects_previous_and_next_portal_weeks(self) -> None:
+        current_week = self.automation._current_week_start()
+        for offset in (-7, 7):
+            target_week = current_week + timedelta(days=offset)
+            page_markup = f"""
+                <div id="week" data-week="{current_week.isoformat()}">
+                    <button aria-label="هفته قبل" onclick="changeWeek(-7)">قبلی</button>
+                    <button onclick="this.parentElement.dataset.week = '{current_week.isoformat()}'">
+                        هفته جاری
+                    </button>
+                    <button aria-label="هفته بعد" onclick="changeWeek(7)">بعدی</button>
+                </div>
+                <table>
+                    <thead><tr><th>روز</th><th>ناهار</th><th>شام</th></tr></thead>
+                </table>
+                <script>
+                    function changeWeek(days) {{
+                        const week = document.querySelector("#week");
+                        const date = new Date(week.dataset.week + "T12:00:00Z");
+                        date.setUTCDate(date.getUTCDate() + days);
+                        week.dataset.week = date.toISOString().slice(0, 10);
+                    }}
+                </script>
+            """
+            with self.automation._open_page() as page:
+                page.set_content(page_markup)
+
+                self.automation._select_portal_week(page, target_week.isoformat())
+
+                selected_week = page.locator("#week").get_attribute("data-week")
+
+            self.assertEqual(selected_week, target_week.isoformat())
+
+    def test_reads_available_and_reserved_meals_for_a_hall(self) -> None:
+        page_markup = """
+            <table>
+                <thead>
+                    <tr><th>روز</th><th>ناهار</th><th>شام</th></tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>شنبه</td>
+                        <td>
+                            <label>
+                                <input type="checkbox" value="food-lunch">
+                                سلف مرکزی برادران - 1 / نوع 1 پرهزینه /
+                                چلو خورشت قیمه سیب زمینی / / 1 قیمت ۳۵۰۰۰ تومان
+                            </label>
+                        </td>
+                        <td>
+                            <label>
+                                <input type="checkbox" value="food-dinner" checked>
+                                نوع 1 پرهزینه | خوراک سالاد الویه |
+                            </label>
+                        </td>
+                    </tr>
+                    <tr><td>یکشنبه</td><td></td><td></td></tr>
+                    <tr><td>دوشنبه</td><td></td><td></td></tr>
+                    <tr><td>سه‌شنبه</td><td></td><td></td></tr>
+                    <tr><td>چهارشنبه</td><td></td><td></td></tr>
+                </tbody>
+            </table>
+        """
+        hall = DiningHall(
+            "hall-1",
+            "سلف مرکزی برادران - 1",
+            "سلف مرکزی برادران",
+        )
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            meals = self.automation._read_hall_meals(
+                page,
+                hall,
+                "2026-11-28",
+            )
+
+        self.assertEqual(
+            meals,
+            [
+                PortalMeal(
+                    week_start="2026-11-28",
+                    weekday=0,
+                    meal=Meal.LUNCH,
+                    dining_hall_value="hall-1",
+                    dining_hall_raw_label="سلف مرکزی برادران - 1",
+                    dining_hall_label="سلف مرکزی برادران",
+                    food_value="food-lunch",
+                    food_raw_label=(
+                        "سلف مرکزی برادران - 1 / نوع 1 پرهزینه / "
+                        "چلو خورشت قیمه سیب زمینی / / 1 قیمت ۳۵۰۰۰ تومان"
+                    ),
+                    food_label="چلو خورشت قیمه سیب زمینی",
+                    available=True,
+                    reserved=False,
+                    price_toman=35_000,
+                ),
+                PortalMeal(
+                    week_start="2026-11-28",
+                    weekday=0,
+                    meal=Meal.DINNER,
+                    dining_hall_value="hall-1",
+                    dining_hall_raw_label="سلف مرکزی برادران - 1",
+                    dining_hall_label="سلف مرکزی برادران",
+                    food_value="food-dinner",
+                    food_raw_label="نوع 1 پرهزینه | خوراک سالاد الویه |",
+                    food_label="خوراک سالاد الویه",
+                    available=True,
+                    reserved=True,
+                ),
+            ],
+        )
+
+    def test_revalidates_staged_reservation_price_and_food_before_submission(self) -> None:
+        page_markup = """
+            <table>
+                <thead><tr><th>روز</th><th>ناهار</th><th>شام</th></tr></thead>
+                <tbody>
+                    <tr>
+                        <td>شنبه</td>
+                        <td><label><input type="checkbox" value="meal-1">
+                            چلو خورشت قیمه سیب زمینی ۳۵۰۰۰ تومان</label></td>
+                        <td></td>
+                    </tr>
+                </tbody>
+            </table>
+        """
+        change = PendingMealChange(
+            week_start="2026-11-28",
+            weekday=0,
+            meal=Meal.LUNCH,
+            action=MealAction.RESERVE,
+            dining_hall_value="hall-1",
+            dining_hall_raw_label="حافظ - ۳",
+            dining_hall_label="حافظ",
+            food_value="meal-1",
+            food_raw_label="چلو خورشت قیمه سیب زمینی",
+            food_label="چلو خورشت قیمه سیب زمینی",
+            price_toman=35_000,
+        )
+        hall = DiningHall("hall-1", "حافظ - ۳", "حافظ")
+
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            availability = self.automation._inspect_staged_meal_change(page, change)
+
+        self.assertEqual(availability.price_toman, 35_000)
+        self.assertFalse(availability.already_reserved)
+
+    def test_refuses_staged_reservation_when_live_food_or_price_changed(self) -> None:
+        hall = DiningHall("hall-1", "حافظ - ۳", "حافظ")
+        for live_text, expected_message in (
+            ("خوراک تازه ۳۵۰۰۰ تومان", "dish no longer matches"),
+            ("چلو خورشت قیمه سیب زمینی ۴۰۰۰۰ تومان", "price changed"),
+        ):
+            page_markup = f"""
+                <table>
+                    <thead><tr><th>روز</th><th>ناهار</th><th>شام</th></tr></thead>
+                    <tbody><tr>
+                        <td>شنبه</td>
+                        <td><label><input type="checkbox" value="meal-1">{live_text}</label></td>
+                        <td></td>
+                    </tr></tbody>
+                </table>
+            """
+            change = PendingMealChange(
+                week_start="2026-11-28",
+                weekday=0,
+                meal=Meal.LUNCH,
+                action=MealAction.RESERVE,
+                dining_hall_value="hall-1",
+                dining_hall_raw_label="حافظ - ۳",
+                dining_hall_label="حافظ",
+                food_value="meal-1",
+                food_raw_label="چلو خورشت قیمه سیب زمینی",
+                food_label="چلو خورشت قیمه سیب زمینی",
+                price_toman=35_000,
+            )
+            with self.automation._open_page() as page:
+                page.set_content(page_markup)
+
+                with self.assertRaisesRegex(ReservationError, expected_message):
+                    self.automation._inspect_staged_meal_change(page, change)
+
+    def test_applies_and_verifies_staged_reserve_and_unreserve_locally(self) -> None:
+        hall = DiningHall("hall-1", "حافظ - ۳", "حافظ")
+        for action, initially_checked, expected_status in (
+            (MealAction.RESERVE, False, "reserved"),
+            (MealAction.UNRESERVE, True, "unreserved"),
+        ):
+            checked_attribute = " checked" if initially_checked else ""
+            page_markup = f"""
+                <table>
+                    <thead><tr><th>روز</th><th>ناهار</th><th>شام</th></tr></thead>
+                    <tbody>
+                        <tr>
+                            <td>شنبه</td>
+                            <td><label><input id="meal" type="checkbox" value="meal-1"
+                                {checked_attribute}>
+                                چلو خورشت قیمه سیب زمینی ۳۵۰۰۰ تومان</label></td>
+                            <td></td>
+                        </tr>
+                    </tbody>
+                </table>
+                <button id="confirm" type="button">تایید</button>
+            """
+            change = PendingMealChange(
+                week_start="2026-11-28",
+                weekday=0,
+                meal=Meal.LUNCH,
+                action=action,
+                dining_hall_value="hall-1",
+                dining_hall_raw_label="حافظ - ۳",
+                dining_hall_label="حافظ",
+                food_value="meal-1",
+                food_raw_label="چلو خورشت قیمه سیب زمینی",
+                food_label="چلو خورشت قیمه سیب زمینی",
+                price_toman=35_000 if action is MealAction.RESERVE else None,
+            )
+            with self.automation._open_page() as page:
+                page.set_content(page_markup)
+                self.automation._confirm_reservation_if_requested = Mock()
+
+                outcome = self.automation._apply_staged_meal_change(page, change)
+
+                checked = page.locator("#meal").is_checked()
+
+            self.assertEqual(outcome.status, expected_status)
+            self.assertEqual(checked, action is MealAction.RESERVE)
+
+    def test_does_not_resubmit_a_staged_reservation_already_confirmed_by_portal(self) -> None:
+        page_markup = """
+            <table>
+                <thead><tr><th>روز</th><th>ناهار</th><th>شام</th></tr></thead>
+                <tbody>
+                    <tr>
+                        <td>شنبه</td>
+                        <td><label><input id="meal" type="checkbox" value="meal-1" checked>
+                            چلو خورشت قیمه سیب زمینی</label></td>
+                        <td></td>
+                    </tr>
+                </tbody>
+            </table>
+            <button id="confirm" type="button"
+                onclick="this.dataset.clicks = Number(this.dataset.clicks || 0) + 1">
+                تایید
+            </button>
+        """
+        change = PendingMealChange(
+            week_start="2026-11-28",
+            weekday=0,
+            meal=Meal.LUNCH,
+            action=MealAction.RESERVE,
+            dining_hall_value="hall-1",
+            dining_hall_raw_label="حافظ - ۳",
+            dining_hall_label="حافظ",
+            food_value="meal-1",
+            food_raw_label="چلو خورشت قیمه سیب زمینی",
+            food_label="چلو خورشت قیمه سیب زمینی",
+            price_toman=35_000,
+        )
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            outcome = self.automation._apply_staged_meal_change(page, change)
+
+            confirmation_clicks = page.locator("#confirm").get_attribute("data-clicks")
+
+        self.assertEqual(outcome.status, "already_reserved")
+        self.assertIsNone(confirmation_clicks)
 
     def test_redacts_credentials_query_and_fragment_from_verbose_urls(self) -> None:
         safe_url = self.automation._safe_url_for_log(
@@ -237,6 +690,103 @@ class LegacyPortalLoginTests(unittest.TestCase):
             "Central Brothers",
             ["Central Brothers"],
         )
+
+    def test_batch_reservation_preflights_balance_before_any_submission(self) -> None:
+        change = PendingMealChange(
+            week_start="2026-11-28",
+            weekday=0,
+            meal=Meal.LUNCH,
+            action=MealAction.RESERVE,
+            dining_hall_value="hall-1",
+            dining_hall_raw_label="Hall 1",
+            dining_hall_label="Hall 1",
+            food_value="meal-1",
+            food_raw_label="Soup",
+            food_label="Soup",
+            price_toman=35_000,
+        )
+        page = Mock()
+        self.automation._login = Mock()
+        self.automation._read_wallet_balance = Mock(return_value=10_000)
+        self.automation._return_to_dashboard = Mock()
+        self.automation._open_food_menu = Mock()
+        self.automation._select_dining_hall_by_value = Mock()
+        self.automation._continue_hall_selection = Mock()
+        self.automation._wait_for_portal_reservation_page = Mock()
+        self.automation._select_portal_week = Mock()
+        self.automation._select_change_context = Mock(
+            return_value=("hall-1", "2026-11-28")
+        )
+        self.automation._inspect_staged_meal_change = Mock(
+            return_value=MealAvailability(0, Meal.LUNCH, "Hall 1", 35_000)
+        )
+        self.automation._apply_staged_meal_change = Mock()
+
+        with patch.object(self.automation, "_open_page", return_value=nullcontext(page)):
+            with self.assertRaises(InsufficientBalanceError):
+                self.automation.apply_pending_meal_changes(Mock(), [change])
+
+        self.automation._apply_staged_meal_change.assert_not_called()
+
+    def test_batch_stops_after_portal_failure_and_reports_unattempted_changes(self) -> None:
+        changes = [
+            PendingMealChange(
+                week_start="2026-11-28",
+                weekday=weekday,
+                meal=meal,
+                action=action,
+                dining_hall_value="hall-1",
+                dining_hall_raw_label="Hall 1",
+                dining_hall_label="Hall 1",
+                food_value=f"meal-{weekday}",
+                food_raw_label=f"Dish {weekday}",
+                food_label=f"Dish {weekday}",
+                price_toman=price,
+            )
+            for weekday, meal, action, price in (
+                (0, Meal.LUNCH, MealAction.RESERVE, 35_000),
+                (1, Meal.LUNCH, MealAction.RESERVE, 40_000),
+                (2, Meal.DINNER, MealAction.UNRESERVE, None),
+            )
+        ]
+        page = Mock()
+        self.automation._login = Mock()
+        self.automation._read_wallet_balance = Mock(return_value=100_000)
+        self.automation._return_to_dashboard = Mock()
+        self.automation._open_food_menu = Mock()
+        self.automation._select_dining_hall_by_value = Mock()
+        self.automation._continue_hall_selection = Mock()
+        self.automation._wait_for_portal_reservation_page = Mock()
+        self.automation._select_portal_week = Mock()
+        self.automation._select_change_context = Mock(
+            side_effect=lambda _page, change, _hall, _week: (
+                change.dining_hall_value,
+                change.week_start,
+            )
+        )
+        self.automation._inspect_staged_meal_change = Mock(
+            side_effect=[
+                MealAvailability(0, Meal.LUNCH, "Hall 1", 35_000),
+                MealAvailability(1, Meal.LUNCH, "Hall 1", 40_000),
+                MealAvailability(2, Meal.DINNER, "Hall 1", 0, already_reserved=True),
+            ]
+        )
+        self.automation._apply_staged_meal_change = Mock(
+            side_effect=[
+                MealChangeOutcome(changes[0], "reserved"),
+                ReservationError("Portal confirmation failed"),
+            ]
+        )
+
+        with patch.object(self.automation, "_open_page", return_value=nullcontext(page)):
+            report = self.automation.apply_pending_meal_changes(Mock(), changes)
+
+        self.assertEqual(
+            [outcome.status for outcome in report.outcomes],
+            ["reserved", "failed", "skipped"],
+        )
+        self.assertEqual(report.required_toman, 75_000)
+        self.assertEqual(self.automation._apply_staged_meal_change.call_count, 2)
 
     def test_refuses_to_submit_credentials_through_an_http_login_form(self) -> None:
         form = Mock()
@@ -551,15 +1101,11 @@ class LegacyPortalLoginTests(unittest.TestCase):
         button.count.return_value = 1
         button.nth.return_value = button
         button.is_visible.return_value = True
-        self.page.get_by_role.return_value = button
+        self.page.get_by_text.return_value = button
 
         self.automation._select_legacy_interface(self.page)
 
-        self.page.get_by_role.assert_called_once_with(
-            "button",
-            name="ادامه با نسخه قدیمی",
-            exact=True,
-        )
+        self.page.get_by_text.assert_called_once_with("ادامه با نسخه قدیمی", exact=True)
         button.wait_for.assert_called_once_with(
             state="visible",
             timeout=self.automation.legacy_prompt_timeout_ms,
@@ -569,7 +1115,7 @@ class LegacyPortalLoginTests(unittest.TestCase):
     def test_continues_when_the_old_version_prompt_is_not_shown(self) -> None:
         button = Mock()
         button.wait_for.side_effect = PlaywrightTimeoutError("timeout")
-        self.page.get_by_role.return_value = button
+        self.page.get_by_text.return_value = button
 
         self.automation._select_legacy_interface(self.page)
 

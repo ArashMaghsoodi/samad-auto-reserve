@@ -1,40 +1,66 @@
-# Implementation Plan: Telegram Menu Shell and Credential Setup
+# Implementation Plan: Telegram Meal Grid and Reservations
 
 ## Overview
 
-Add a private-chat inline menu for current bot actions, provide credential setup through that menu, and add durable storage for a remembered dining hall per user/day/meal. The Sat-Wed food grid, live portal menu/hall fetching, staged reservation toggles, and scheduler changes remain deferred.
+Extend the approved Telegram inline menu with a live Sat-Wed Lunch/Dinner grid backed by a per-user portal hall cache. Users can inspect meals and reservation status, stage desired changes across weeks, then explicitly submit or cancel those changes. The existing automatic weekly scheduler remains unchanged.
 
 ## Architecture Decisions
 
-- Use pyTelegramBotAPI inline callback buttons and retain existing slash handlers for compatibility; advertise only `/start` and `/help`.
-- Reuse existing credential state transitions, encryption, privacy warning, and best-effort password-message deletion.
-- Keep remembered halls in a separate SQLite table from active meal preferences. Upserting an active preference remembers its hall; removing an active preference does not erase the remembered choice.
-- Do not add portal scraping, new schedule behavior, or a food-grid placeholder in this iteration.
+- Keep the existing secure Playwright login and request protections; expose portal catalog and staged-reservation operations through the existing automation/service/repository boundaries.
+- Persist hall catalog entries and pending actions per Telegram user. Refresh meal/reservation state when entering the grid or changing weeks; provide a separate manual hall refresh.
+- Keep exact portal option values and raw meal labels for portal operations. Normalize labels only for Telegram display.
+- Use one Reserve action for all browsed weeks. Portal submission remains sequential, so verify and report each result; clear only confirmed actions.
+- Retain the current menu implementation and all uncommitted changes. Do not commit or push unless explicitly requested.
 
 ## Task List
 
-### Phase 1: Preference Memory
-- [x] Task 1: Persist remembered dining halls independently from active preferences.
+### Completed Foundation
+- [x] Tasks 1-4: Remembered-hall persistence, inline menu, credentials flow, and menu documentation.
 
-### Phase 2: Menu and Credentials
-- [x] Task 2: Add the inline main menu and callback navigation for current actions.
-- [x] Task 3: Connect credential setup, cancellation, and completion to the menu.
-- [x] Task 4: Update README guidance for the menu-first interface and deferred grid.
+### Phase 1: Portal Catalog
+- [x] Task 5: Persisting portal hall data and staged actions.
+- [x] Task 6: Fetching and normalizing portal halls, meals, and reservation states.
+- [x] Task 7: Loading fresh catalog data through the menu with progress feedback.
 
-### Checkpoint: Review
-- [x] Focused storage and Telegram tests pass.
-- [x] Full suite is checked; the previously observed unrelated login-test failure remains.
-- [x] No credential or user-entered values appear in callback data or logs.
+### Checkpoint: Catalog
+- [x] Storage, parser, service, and focused Telegram tests pass.
+- [x] Catalog displays normalized labels but retains exact portal values.
+- [x] No portal reservation is submitted by catalog loading.
+
+### Phase 2: Meal Grid and Staging
+- [x] Task 8: Rendering week navigation and staging dish/hall choices.
+
+### Phase 3: Batch Submission
+- [x] Task 9: Applying staged changes through the portal.
+- [x] Task 10: Serializing batches and reconciling persisted pending actions.
+- [x] Task 11: Wiring Reserve and Cancel actions into the menu.
+
+### Checkpoint: Reservation Flow
+- [x] Local tests prove reserve/unreserve verification, partial-result handling, and idempotent retries.
+- [x] Cancel clears staged changes without portal side effects.
+- [x] Automatic scheduled-run behavior remains unchanged.
+
+### Phase 4: Documentation and Final Verification
+- [x] Task 12: Document the meal grid, caching, staging, and reservation behavior.
+
+### Checkpoint: Complete
+- [x] Focused and full test suites checked; 116 of 117 tests pass, with the known login-navigation test failure reported.
+- [x] Syntax and whitespace checks pass.
+- [x] No live portal reservation was used for testing.
+- [x] All feature changes remain uncommitted.
 
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Old user databases need the new remembered-halls table | Medium | Create it idempotently during repository initialization; do not rewrite or drop existing tables. |
-| Callback actions may be replayed or used outside private chats | Medium | Validate callback origin/user context, answer callbacks, and apply the existing private-chat guard. |
-| Sensitive password messages may resist deletion | High | Retain current best-effort deletion and explicit user warning when deletion fails. |
-| Deferred meal-grid features could be mistaken as part of this release | Low | Keep them explicitly out of current menus and document the deferral. |
+| Legacy portal markup or week controls differ from screenshots | High | Use current locators/patterns, explicit uniqueness checks, local DOM fixtures, and fail closed on ambiguous structure. |
+| Display normalization could collapse distinct portal values | High | Preserve raw values/IDs and use normalized text only as presentation; test supplied examples and ambiguity cases. |
+| Multi-week portal submissions cannot be atomic | High | Preflight total balance, submit sequentially, verify each slot, report partial success, and retain unapplied actions. |
+| Stale staged changes could repeat a portal operation | High | Re-read live state before each mutation and treat already-satisfied desired state as completed without resubmitting. |
+| Portal test could accidentally create a real reservation | High | Test only with mocks/local Playwright DOM and never use a real account or portal confirmation endpoint in tests. |
+| Cached hall list becomes stale | Medium | Add an explicit refresh-halls action while preserving pending changes. |
+| Existing `samad_automation.py` contains a known unrelated login test failure | Medium | Keep this feature scoped; track/report existing failures, do not modify login behavior unless this change causes a regression. |
 
 ## Open Questions
 
-None. The user approved preserving legacy command handlers and deferring grid/portal-fetch/scheduler changes.
+None. The user approved the capability map, common menu across halls (except missing dinner at `سلف مرکزی برادران - 1`), dish→hall selection, persisted staged changes, one Reserve action across browsed weeks, and the final previous/current/next navigation row.
