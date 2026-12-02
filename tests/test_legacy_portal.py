@@ -218,9 +218,42 @@ class LegacyPortalLoginTests(unittest.TestCase):
             self.assertEqual(page.locator("#selectself_selfListId").count(), 1)
             self.assertEqual(page.locator(".login-input-container").count(), 0)
 
+    def test_does_not_reselect_the_interface_while_the_hall_selector_is_loading(self) -> None:
+        page_markup = """
+            <button type="button" onclick="
+                const choice = document.createElement('a');
+                choice.textContent = 'ادامه با نسخه قدیمی';
+                choice.href = '#login';
+                choice.onclick = event => {
+                    event.preventDefault();
+                    document.body.insertAdjacentHTML(
+                        'beforeend',
+                        `<form class='login-input-container'></form>`
+                    );
+                };
+                document.body.append(choice);
+                setTimeout(() => {
+                    const select = document.createElement('select');
+                    select.id = 'selectself_selfListId';
+                    select.innerHTML = `<option value='1'>سلف مرکزی برادران - 1</option>`;
+                    document.body.append(select);
+                }, 300);
+            ">رزرو غذا</button>
+        """
+        self.automation.timeout_ms = 1_000
+        self.automation.legacy_prompt_timeout_ms = 100
+        with self.automation._open_page() as page:
+            page.set_content(page_markup)
+
+            self.automation._open_food_menu(page)
+
+            self.assertEqual(page.locator("#selectself_selfListId").count(), 1)
+            self.assertEqual(page.locator(".login-input-container").count(), 0)
+
     def test_continues_to_legacy_portal_when_food_menu_shows_version_prompt(self) -> None:
         page_markup = """
             <button type="button" onclick="
+                this.remove();
                 const prompt = document.createElement('div');
                 prompt.innerHTML = `<a href='#legacy'>ادامه با نسخه قدیمی</a>`;
                 prompt.querySelector('a').onclick = event => {

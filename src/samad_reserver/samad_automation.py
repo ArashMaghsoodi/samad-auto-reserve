@@ -961,19 +961,22 @@ class SamadAutomation:
                 continue
             # Check if dashboard is already visible
             try:
-                found = page.evaluate(
-                    "() => Array.from(document.querySelectorAll('body *')).some(element => "
-                    "element.textContent.trim() === 'رزرو غذا' && "
-                    "!element.closest('.app-collapsible-item') && "
-                    "element.getClientRects().length > 0)"
-                )
-                if found:
+                if self._student_dashboard_is_visible(page):
                     return
             except PlaywrightError:
                 pass
             page.wait_for_timeout(300)
 
         raise ReservationError("The legacy portal student dashboard did not load")
+
+    @staticmethod
+    def _student_dashboard_is_visible(page: Page) -> bool:
+        return page.evaluate(
+            "() => Array.from(document.querySelectorAll('body *')).some(element => "
+            "element.textContent.trim() === 'رزرو غذا' && "
+            "!element.closest('.app-collapsible-item') && "
+            "element.getClientRects().length > 0)"
+        )
 
     def _open_food_menu(self, page: Page) -> None:
         self._click_unique(
@@ -987,7 +990,8 @@ class SamadAutomation:
                 timeout=self.legacy_prompt_timeout_ms,
             )
         except PlaywrightTimeoutError:
-            self._select_legacy_interface(page)
+            if not self._student_dashboard_is_visible(page):
+                self._select_legacy_interface(page)
         try:
             hall_selector.wait_for(
                 state="visible",
